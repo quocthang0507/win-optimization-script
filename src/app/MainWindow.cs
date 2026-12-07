@@ -299,6 +299,7 @@ public sealed class MainWindow : Window
 
         var rootGrid = new Grid
         {
+            RequestedTheme = CurrentElementTheme,
             Background = AppBackgroundBrush(CurrentElementTheme)
         };
         rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -351,7 +352,14 @@ public sealed class MainWindow : Window
                 Content = _activityFlyoutContent
             }
         };
-        activityFlyout.Opening += (_, _) => RefreshActivityFlyout();
+        activityFlyout.Opening += (_, _) =>
+        {
+            if (activityFlyout.Content is FrameworkElement flyoutRoot)
+            {
+                flyoutRoot.RequestedTheme = Navigation_Internal.ActualTheme;
+            }
+            RefreshActivityFlyout();
+        };
 
         var activityButton = new Button
         {
@@ -1756,6 +1764,7 @@ public sealed class MainWindow : Window
         };
         CurrentElementTheme = elementTheme;
         Navigation_Internal.RequestedTheme = elementTheme;
+        _activityFlyoutContent.RequestedTheme = elementTheme;
         if (Content is FrameworkElement fe)
         {
             fe.RequestedTheme = elementTheme;
