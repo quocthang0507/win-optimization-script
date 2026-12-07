@@ -162,6 +162,65 @@ public sealed class StorageCleanupServiceTests
         Assert.Equal("cache-19", folderCandidates[0].Label);
     }
 
+    [Fact]
+    public async Task CleanupAsync_ReportsActualFileSizeRatherThanStaleEstimate()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "WinOptimizationApp.Tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var filePath = Path.Combine(root, "grown.tmp");
+        await File.WriteAllBytesAsync(filePath, new byte[256]);
+        var service = new StorageCleanupService(new ReportService(new PathService(root)));
+
+        try
+        {
+            var candidate = new StorageCleanupCandidate(
+                "file:grown",
+                "grown.tmp",
+                filePath,
+                EstimatedBytes: 10, // Stale estimate
+                RiskLevel.Safe,
+                StorageCleanupMode.PermanentDelete,
+                "Temporary file.",
+                false);
+
+            var result = await service.CleanupAsync([candidate]);
+            Assert.True(result.Success);
+            Assert.Equal(256, result.FreedBytes);
+            Assert.Equal(1, result.FilesRemoved);
+            Assert.False(File.Exists(filePath));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void CreateCandidates_ClassifiesDevAndAiFoldersWithAccurateRiskAndRecycleBinMode()
+    {
+        var dirs = new[]
+        {
+            new DiskItem { Name = "avd", FullPath = @"C:\Users\dev\.android\avd", IsDirectory = true, Size = 6_000_000_000 },
+            new DiskItem { Name = "models", FullPath = @"C:\Users\dev\.ollama\models", IsDirectory = true, Size = 2_000_000_000 },
+            new DiskItem { Name = "models", FullPath = @"C:\Users\dev\.lmstudio\models", IsDirectory = true, Size = 1_500_000_000 },
+            new DiskItem { Name = "official_models", FullPath = @"C:\Users\dev\.paddlex\official_models", IsDirectory = true, Size = 1_400_000_000 },
+            new DiskItem { Name = "repository", FullPath = @"C:\Users\dev\.m2\repository", IsDirectory = true, Size = 200_000_000 },
+            new DiskItem { Name = "caches", FullPath = @"C:\Users\dev\.gradle\caches", IsDirectory = true, Size = 300_000_000 },
+            new DiskItem { Name = "extensions", FullPath = @"C:\Users\dev\.vscode\extensions", IsDirectory = true, Size = 3_000_000_000 }
+        };
+
+        var result = CreateScanResult([], dirs);
+        var candidates = StorageCleanupService.CreateCandidates(result);
+
+        Assert.Contains(candidates, c => c.SourcePath == @"C:\Users\dev\.android\avd" && c.RiskLevel == RiskLevel.High && c.CleanupMode == StorageCleanupMode.MoveToRecycleBin);
+        Assert.Contains(candidates, c => c.SourcePath == @"C:\Users\dev\.ollama\models" && c.RiskLevel == RiskLevel.High);
+        Assert.Contains(candidates, c => c.SourcePath == @"C:\Users\dev\.lmstudio\models" && c.RiskLevel == RiskLevel.High);
+        Assert.Contains(candidates, c => c.SourcePath == @"C:\Users\dev\.paddlex\official_models" && c.RiskLevel == RiskLevel.Medium);
+        Assert.Contains(candidates, c => c.SourcePath == @"C:\Users\dev\.m2\repository" && c.RiskLevel == RiskLevel.Medium);
+        Assert.Contains(candidates, c => c.SourcePath == @"C:\Users\dev\.gradle\caches" && c.RiskLevel == RiskLevel.Medium);
+        Assert.Contains(candidates, c => c.SourcePath == @"C:\Users\dev\.vscode\extensions" && c.RiskLevel == RiskLevel.High);
+    }
+
     private static DiskScanResult CreateScanResult(IReadOnlyList<DiskItem> largestFiles, IReadOnlyList<DiskItem> rootChildren)
     {
         var root = CreateDirectory("root", rootChildren.Sum(item => item.Size));

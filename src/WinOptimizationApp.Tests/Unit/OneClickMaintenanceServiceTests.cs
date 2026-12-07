@@ -15,9 +15,16 @@ public sealed class OneClickMaintenanceServiceTests
             .ToList();
 
         Assert.Contains(defaults, item => item.TaskId == "cleanup.temp");
-        Assert.Single(defaults);
+        Assert.Contains(defaults, item => item.TaskId == "cleanup.thumbnails");
+        Assert.Contains(defaults, item => item.TaskId == "cleanup.tooljunk");
+        Assert.Equal(3, defaults.Count);
         Assert.DoesNotContain(defaults, item => item.IsPerformanceAction);
-        Assert.All(defaults, item => Assert.NotEqual(RiskLevel.High, _catalog.GetById(item.TaskId).RiskLevel));
+        Assert.All(defaults, item =>
+        {
+            var task = _catalog.GetById(item.TaskId);
+            Assert.Equal(RiskLevel.Safe, task.RiskLevel);
+            Assert.False(task.RequiresAdmin);
+        });
     }
 
     [Fact]
@@ -30,6 +37,8 @@ public sealed class OneClickMaintenanceServiceTests
             "cleanup.prefetch",
             "cleanup.defenderlogs",
             "cleanup.systemdumps",
+            "cleanup.windowslogs",
+            "cleanup.aicaches",
             "cleanup.windowsupdate"
         ];
 

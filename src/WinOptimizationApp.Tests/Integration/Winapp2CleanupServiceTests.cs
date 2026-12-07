@@ -123,6 +123,76 @@ public sealed class Winapp2CleanupServiceTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task PreviewAndRun_SupportMultiPatternsReadOnlyFilesAndRemoveSelfDirectoryPruning()
+    {
+        var cacheDir = Path.Combine(_root, "TestBrowser", "Cache", "Nested");
+        Directory.CreateDirectory(cacheDir);
+        var ldbFile = Path.Combine(cacheDir, "0001.ldb");
+        var lockFile = Path.Combine(cacheDir, "LOCK");
+        var keepFile = Path.Combine(cacheDir, "README.txt");
+
+        await File.WriteAllBytesAsync(ldbFile, new byte[64]);
+        await File.WriteAllBytesAsync(lockFile, new byte[32]);
+        await File.WriteAllBytesAsync(keepFile, new byte[16]);
+        File.SetAttributes(ldbFile, FileAttributes.ReadOnly);
+
+        var entry = new CleanerEntry { Name = "MultiPattern Browser" };
+        entry.FileKeys.Add(FileKeyEntry.Parse($"{Path.Combine(_root, "TestBrowser", "Cache")}|*.ldb;LOCK|REMOVESELF"));
+
+        var service = new Winapp2CleanupService(new ReportService(new PathService(_root)));
+        var preview = await service.PreviewAsync([entry]);
+
+        Assert.Equal(2, preview.Candidates.Count);
+        Assert.Equal(96, preview.TotalBytes);
+
+        // Remove keepFile so REMOVESELF directory pruning can delete the now-empty tree cleanly.
+        File.Delete(keepFile);
+
+        var result = await service.RunAsync(preview, 1);
+        Assert.True(result.Success);
+        Assert.Equal(2, result.FilesRemoved);
+        Assert.Equal(96, result.FreedBytes);
+        Assert.False(File.Exists(ldbFile));
+        Assert.False(File.Exists(lockFile));
+        Assert.False(Directory.Exists(Path.Combine(_root, "TestBrowser", "Cache")));
+    }
+
+    [Fact]
+    public async Task PreviewAndRun_SupportMultiPatternsReadOnlyAndRemoveSelfPruning()
+    {
+        var cacheRoot = Path.Combine(_root, "MultiApp", "Cache");
+        var nestedDir = Path.Combine(cacheRoot, "Sub");
+        Directory.CreateDirectory(nestedDir);
+
+        var ldbFile = Path.Combine(nestedDir, "0001.ldb");
+        var lockFile = Path.Combine(cacheRoot, "LOCK");
+        var keepFile = Path.Combine(cacheRoot, "keep.dat");
+        await File.WriteAllBytesAsync(ldbFile, new byte[45]);
+        await File.WriteAllBytesAsync(lockFile, new byte[15]);
+        await File.WriteAllBytesAsync(keepFile, new byte[90]);
+        File.SetAttributes(ldbFile, FileAttributes.ReadOnly);
+
+        var entry = new CleanerEntry { Name = "MultiPatternApp" };
+        entry.FileKeys.Add(FileKeyEntry.Parse($"{cacheRoot}|*.ldb;LOCK|REMOVESELF"));
+
+        var service = new Winapp2CleanupService(new ReportService(new PathService(_root)));
+        var preview = await service.PreviewAsync([entry]);
+
+        Assert.Equal(2, preview.Candidates.Count);
+        Assert.Equal(60, preview.TotalBytes);
+
+        var result = await service.RunAsync(preview, 1);
+        Assert.True(result.Success);
+        Assert.Equal(2, result.FilesRemoved);
+        Assert.Equal(60, result.FreedBytes);
+        Assert.False(File.Exists(ldbFile));
+        Assert.False(File.Exists(lockFile));
+        Assert.False(Directory.Exists(nestedDir));
+        Assert.True(File.Exists(keepFile));
+        Assert.True(Directory.Exists(cacheRoot));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);

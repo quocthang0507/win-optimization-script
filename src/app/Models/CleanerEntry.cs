@@ -30,15 +30,21 @@ public class FileKeyEntry
     public string Path { get; set; } = string.Empty;
     public string Extension { get; set; } = "*.*";
     public bool Recurse { get; set; }
+    public bool RemoveSelf { get; set; }
 
     public static FileKeyEntry Parse(string value)
     {
         var parts = value.Split('|');
+        var flag = parts.Length > 2 ? parts[2].Trim() : string.Empty;
+        var removeSelf = flag.Equals("REMOVESELF", StringComparison.OrdinalIgnoreCase);
+        var recurse = removeSelf || flag.Equals("RECURSE", StringComparison.OrdinalIgnoreCase);
+
         return new FileKeyEntry
         {
             Path = parts[0],
             Extension = parts.Length > 1 ? parts[1] : "*.*",
-            Recurse = parts.Length > 2 && parts[2].Equals("RECURSE", StringComparison.OrdinalIgnoreCase)
+            Recurse = recurse,
+            RemoveSelf = removeSelf
         };
     }
 }

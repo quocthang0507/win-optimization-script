@@ -27,19 +27,36 @@ public sealed class StorageCleanupService(ReportService reports)
                 false));
         }
 
+        var seenFolderPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var folder in result.Root.Children
                      .Where(child => child.IsDirectory && IsLikelyCacheFolder(child))
                      .OrderByDescending(child => child.Size)
                      .Take(12))
+        {
+            if (seenFolderPaths.Add(folder.FullPath))
+            {
+                candidates.Add(new StorageCleanupCandidate(
+                    $"folder:{folder.FullPath}",
+                    folder.Name,
+                    folder.FullPath,
+                    folder.Size,
+                    RiskLevel.Medium,
+                    StorageCleanupMode.MoveToRecycleBin,
+                    GetCacheFolderReason(folder),
+                    true));
+            }
+        }
+
+        foreach (var (folder, risk, reason) in CollectDevAndAiFolderCandidates(result, seenFolderPaths).Take(12))
         {
             candidates.Add(new StorageCleanupCandidate(
                 $"folder:{folder.FullPath}",
                 folder.Name,
                 folder.FullPath,
                 folder.Size,
-                RiskLevel.Medium,
+                risk,
                 StorageCleanupMode.MoveToRecycleBin,
-                "Large cache/temp-like folder.",
+                reason,
                 true));
         }
 
@@ -78,6 +95,10 @@ public sealed class StorageCleanupService(ReportService reports)
 
             try
             {
+                var actualBytes = !candidate.IsDirectory
+                    ? new FileInfo(candidate.SourcePath).Length
+                    : candidate.EstimatedBytes;
+
                 if (candidate.CleanupMode == StorageCleanupMode.MoveToRecycleBin)
                 {
                     MoveToRecycleBin(candidate);
@@ -87,9 +108,9 @@ public sealed class StorageCleanupService(ReportService reports)
                     DeletePermanently(candidate);
                 }
 
-                freedBytes += candidate.EstimatedBytes;
+                freedBytes += actualBytes;
                 removed++;
-                messages.Add($"{candidate.Label}: {Formatters.FormatBytes(candidate.EstimatedBytes)}");
+                messages.Add($"{candidate.Label}: {Formatters.FormatBytes(actualBytes)}");
             }
             catch (Exception ex)
             {
@@ -251,6 +272,96 @@ public sealed class StorageCleanupService(ReportService reports)
         var name = item.Name.ToLowerInvariant();
         return name.Contains("cache", StringComparison.Ordinal) ||
                name.Contains("temp", StringComparison.Ordinal);
+    }
+
+    private static string GetCacheFolderReason(DiskItem item)
+    {
+        return item.Name.Equals(".cache", StringComparison.OrdinalIgnoreCase)
+            ? "Developer & AI shared cache folder."
+            : "Large cache/temp-like folder.";
+    }
+
+    internal static bool TryClassifyDevOrAiFolder(DiskItem folder, out RiskLevel risk, out string reason)
+    {
+        risk = RiskLevel.Medium;
+        reason = string.Empty;
+        if (!folder.IsDirectory || string.IsNullOrWhiteSpace(folder.FullPath))
+        {
+            return false;
+        }
+
+        var normalized = folder.FullPath
+            .Replace('/', '\\')
+            .TrimEnd('\\');
+
+        (string Suffix, RiskLevel Risk, string Reason)[] rules =
+        [
+            (@"\.android\avd", RiskLevel.High, "Android Virtual Device (AVD) emulator images — review before moving to Recycle Bin."),
+            (@"\.ollama\models", RiskLevel.High, "Ollama local LLM models — review unused models before removing."),
+            (@"\.lmstudio\models", RiskLevel.High, "LM Studio local GGUF models — review unused models before removing."),
+            (@"\.paddlex\official_models", RiskLevel.Medium, "PaddleX pretrained OCR/CV models (re-downloadable)."),
+            (@"\.m2\repository", RiskLevel.Medium, "Maven local package cache (re-downloadable)."),
+            (@"\.gradle\caches", RiskLevel.Medium, "Gradle build cache (re-downloadable)."),
+            (@"\.vscode\extensions", RiskLevel.High, "VS Code installed extensions — review before removing.")
+        ];
+
+        foreach (var (suffix, ruleRisk, ruleReason) in rules)
+        {
+            if (normalized.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                risk = ruleRisk;
+                reason = ruleReason;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static IEnumerable<(DiskItem Folder, RiskLevel Risk, string Reason)> CollectDevAndAiFolderCandidates(
+        DiskScanResult result,
+        HashSet<string> seenFolderPaths)
+    {
+        var candidates = new List<(DiskItem Folder, RiskLevel Risk, string Reason)>();
+
+        void VisitDirectory(DiskItem dir)
+        {
+            if (!dir.IsDirectory)
+            {
+                return;
+            }
+
+            if (TryClassifyDevOrAiFolder(dir, out var risk, out var reason) &&
+                seenFolderPaths.Add(dir.FullPath))
+            {
+                candidates.Add((dir, risk, reason));
+            }
+
+            foreach (var child in dir.Children)
+            {
+                if (child.IsDirectory)
+                {
+                    VisitDirectory(child);
+                }
+            }
+        }
+
+        foreach (var child in result.Root.Children)
+        {
+            VisitDirectory(child);
+        }
+
+        foreach (var item in result.IndexedItems)
+        {
+            if (item.IsDirectory &&
+                TryClassifyDevOrAiFolder(item, out var risk, out var reason) &&
+                seenFolderPaths.Add(item.FullPath))
+            {
+                candidates.Add((item, risk, reason));
+            }
+        }
+
+        return candidates.OrderByDescending(c => c.Folder.Size);
     }
 
     private static RiskLevel GetRisk(DiskItem item)

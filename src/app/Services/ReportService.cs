@@ -208,14 +208,34 @@ public sealed class ReportService
 
     public OptimizationHistorySummary GetHistorySummary()
     {
-        var reports = GetRecentReports(100);
-        long totalFreed = reports.Sum(r => Math.Max(0, r.FreedBytes));
-        int totalFiles = reports.Sum(r => Math.Max(0, r.FilesRemoved));
+        var allReports = GetRecentReports(int.MaxValue);
+        var childReports = allReports
+            .Where(r => !r.TaskId.Equals("maintenance.oneclick", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        var effectiveReports = allReports
+            .Where(report =>
+            {
+                if (!report.TaskId.Equals("maintenance.oneclick", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                var windowStart = report.StartedAt.AddSeconds(-5);
+                var windowEnd = report.FinishedAt.AddSeconds(5);
+                var hasOverlappingChild = childReports.Any(child =>
+                    child.FinishedAt >= windowStart && child.StartedAt <= windowEnd);
+                return !hasOverlappingChild;
+            })
+            .ToList();
+
+        long totalFreed = effectiveReports.Sum(r => Math.Max(0, r.FreedBytes));
+        int totalFiles = effectiveReports.Sum(r => Math.Max(0, r.FilesRemoved));
         return new OptimizationHistorySummary(
             totalFreed,
             totalFiles,
-            reports.Count,
-            reports.FirstOrDefault()?.FinishedAt
+            effectiveReports.Count,
+            allReports.FirstOrDefault()?.FinishedAt
         );
     }
 }

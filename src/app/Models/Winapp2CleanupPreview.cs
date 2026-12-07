@@ -9,5 +9,6 @@ public sealed record Winapp2CleanupPreview(
     IReadOnlyList<Winapp2CleanupCandidate> Candidates,
     IReadOnlyList<string> Warnings)
 {
+    public IReadOnlyList<string> RemoveSelfDirectories { get; init; } = [];
     public long TotalBytes => Candidates.Sum(candidate => candidate.Bytes);
 }

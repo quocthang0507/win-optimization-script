@@ -71,4 +71,35 @@ public sealed class Winapp2ServiceTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task GetDetectedEntriesAsync_DetectsRegistryDetectKeys()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "WinOptimizationApp.Tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var databasePath = Path.Combine(root, "registry-detect.ini");
+        var cachePath = Path.Combine(root, "cache");
+        Directory.CreateDirectory(cachePath);
+
+        await File.WriteAllTextAsync(databasePath, $"""
+            [Registry Detected App]
+            Detect=HKCU\Software\WinOptimizationAppTest\InstalledApp
+            FileKey1={cachePath}|*.tmp
+            """);
+
+        var fakeRegistry = new InMemoryRegistryAccessor();
+        fakeRegistry.CreateKey("HKCU", @"Software\WinOptimizationAppTest\InstalledApp");
+
+        try
+        {
+            var entries = await new Winapp2Service(fakeRegistry).GetDetectedEntriesAsync(databasePath);
+
+            var entry = Assert.Single(entries);
+            Assert.Equal("Registry Detected App", entry.Name);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 }

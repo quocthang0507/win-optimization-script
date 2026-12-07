@@ -10,14 +10,16 @@ namespace WinOptimizationApp.Services;
 public class Winapp2Service
 {
     private readonly Winapp2Parser _parser;
+    private readonly IRegistryAccessor _registry;
     private List<CleanerEntry>? _cachedEntries;
     private string? _cachedDatabasePath;
     private DateTime _cachedDatabaseWriteTimeUtc;
     private long _cachedDatabaseLength;
 
-    public Winapp2Service()
+    public Winapp2Service(IRegistryAccessor? registry = null)
     {
         _parser = new Winapp2Parser();
+        _registry = registry ?? new WindowsRegistryAccessor();
     }
 
     public async Task<List<CleanerEntry>> GetDetectedEntriesAsync(string? customDatabasePath = null)
@@ -60,7 +62,7 @@ public class Winapp2Service
         return _cachedEntries;
     }
 
-    private static bool IsDetected(CleanerEntry entry)
+    internal bool IsDetected(CleanerEntry entry)
     {
         foreach (var detectFile in entry.DetectFiles)
         {
@@ -70,14 +72,85 @@ public class Winapp2Service
             }
         }
 
-        // Some entries do not declare DetectFile, so fall back to their cleanup targets.
-        foreach (var fileKey in entry.FileKeys)
+        foreach (var detectKey in entry.DetectKeys)
         {
-            if (PathExpander.Exists(fileKey.Path))
+            if (RegistryDetectKeyExists(detectKey))
             {
                 return true;
             }
         }
+
+        if (!string.IsNullOrWhiteSpace(entry.SpecialDetect) && SpecialDetectExists(entry.SpecialDetect))
+        {
+            return true;
+        }
+
+        // Only fall back to FileKeys when the entry declares no explicit detection rules.
+        if (entry.DetectFiles.Count == 0 && entry.DetectKeys.Count == 0 && string.IsNullOrWhiteSpace(entry.SpecialDetect))
+        {
+            foreach (var fileKey in entry.FileKeys)
+            {
+                if (PathExpander.Exists(fileKey.Path))
+                {
+                    return true;
+                }
+            }
+        }
+
         return false;
+    }
+
+    private bool RegistryDetectKeyExists(string detectKey)
+    {
+        if (string.IsNullOrWhiteSpace(detectKey))
+        {
+            return false;
+        }
+
+        var separator = detectKey.IndexOf('\\');
+        if (separator <= 0 || separator >= detectKey.Length - 1)
+        {
+            return false;
+        }
+
+        var hive = detectKey[..separator].Trim();
+        var subKey = detectKey[(separator + 1)..].Trim();
+        if (string.IsNullOrWhiteSpace(subKey))
+        {
+            return false;
+        }
+
+        try
+        {
+            return _registry.KeyExists(hive, subKey);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool SpecialDetectExists(string specialDetect)
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+
+        return specialDetect.Trim().ToUpperInvariant() switch
+        {
+            "DET_CHROME" =>
+                Directory.Exists(Path.Combine(localAppData, "Google", "Chrome", "User Data")) ||
+                Directory.Exists(Path.Combine(localAppData, "Microsoft", "Edge", "User Data")) ||
+                Directory.Exists(Path.Combine(localAppData, "BraveSoftware", "Brave-Browser", "User Data")) ||
+                Directory.Exists(Path.Combine(localAppData, "Vivaldi", "User Data")),
+            "DET_MOZILLA" =>
+                Directory.Exists(Path.Combine(appData, "Mozilla", "Firefox", "Profiles")) ||
+                Directory.Exists(Path.Combine(localAppData, "Mozilla", "Firefox", "Profiles")),
+            "DET_OPERA" =>
+                Directory.Exists(Path.Combine(appData, "Opera Software")) ||
+                Directory.Exists(Path.Combine(localAppData, "Opera Software")),
+            "DET_THUNDERBIRD" =>
+                Directory.Exists(Path.Combine(appData, "Thunderbird", "Profiles")),
+            _ => false
+        };
     }
 }

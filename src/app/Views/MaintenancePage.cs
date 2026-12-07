@@ -508,9 +508,27 @@ public sealed partial class MaintenancePage : BasePage
         var actions = new AdaptiveWrapPanel();
         _oneClickRunButton = ActionButton(T("oneClick.analyze"), Symbol.Play, async (_, _) => await RunOneClickAsync());
         _oneClickRunButton.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+        var selectAllSafeButton = ActionButton(T("oneClick.selectAllSafe"), Symbol.SelectAll, (_, _) =>
+        {
+            if (_oneClickRunning) return;
+            foreach (var (definition, task) in MainWindow.OneClickMaintenance.GetItems())
+            {
+                if (!definition.IsPerformanceAction &&
+                    task.Group.Equals("Cleanup", StringComparison.OrdinalIgnoreCase) &&
+                    task.RiskLevel != RiskLevel.High &&
+                    !task.Id.Equals("cleanup.aicaches", StringComparison.OrdinalIgnoreCase) &&
+                    _oneClickSelections.TryGetValue(task.Id, out var box) &&
+                    box.IsEnabled)
+                {
+                    box.IsChecked = true;
+                }
+            }
+            UpdateOneClickSelectionSummary();
+        });
         _oneClickStopButton = ActionButton(T("common.stop"), Symbol.Stop, (_, _) => _oneClickCancellation?.Cancel());
         _oneClickStopButton.IsEnabled = false;
         actions.Children.Add(_oneClickRunButton);
+        actions.Children.Add(selectAllSafeButton);
         actions.Children.Add(_oneClickStopButton);
         footer.Children.Add(actions);
         stack.Children.Add(new Border

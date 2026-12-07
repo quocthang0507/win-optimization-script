@@ -47,4 +47,15 @@ FileKey1=%LocalAppData%\Mozilla\Firefox\Profiles|*.*|RECURSE
         Assert.Single(firefox.DetectFiles);
         Assert.Single(firefox.FileKeys);
     }
+
+    [Fact]
+    public void FileKeyEntry_Parse_HandlesRemoveSelfAndMultiExtensions()
+    {
+        var entry = FileKeyEntry.Parse(@"%LocalAppData%\TestApp\Cache|*.ldb;CURRENT;LOCK|REMOVESELF");
+
+        Assert.Equal(@"%LocalAppData%\TestApp\Cache", entry.Path);
+        Assert.Equal("*.ldb;CURRENT;LOCK", entry.Extension);
+        Assert.True(entry.Recurse);
+        Assert.True(entry.RemoveSelf);
+    }
 }

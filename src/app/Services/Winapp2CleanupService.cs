@@ -68,6 +68,11 @@ public sealed class Winapp2CleanupService(ReportService reports)
                     }
 
                     var actualBytes = new FileInfo(candidate.Path).Length;
+                    var attributes = File.GetAttributes(candidate.Path);
+                    if ((attributes & FileAttributes.ReadOnly) != 0)
+                    {
+                        File.SetAttributes(candidate.Path, attributes & ~FileAttributes.ReadOnly);
+                    }
                     File.Delete(candidate.Path);
                     freedBytes += actualBytes;
                     filesRemoved++;
@@ -77,6 +82,12 @@ public sealed class Winapp2CleanupService(ReportService reports)
                     filesSkipped++;
                     errors.Add($"{candidate.Entry}: {ex.Message}");
                 }
+            }
+
+            foreach (var removeSelfDir in preview.RemoveSelfDirectories)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                TryPruneEmptyDirectoryTree(removeSelfDir, protectedPaths, restrictCustomDatabase);
             }
         }, cancellationToken);
 
@@ -103,6 +114,7 @@ public sealed class Winapp2CleanupService(ReportService reports)
     {
         var candidates = new List<Winapp2CleanupCandidate>();
         var warnings = new List<string>();
+        var removeSelfDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var suppressedWarningCount = 0;
 
@@ -132,9 +144,17 @@ public sealed class Winapp2CleanupService(ReportService reports)
             {
                 try
                 {
+                    var patterns = ParsePatterns(fileKey.Extension);
                     foreach (var directory in ExpandDirectories(PathExpander.Expand(fileKey.Path)))
                     {
                         cancellationToken.ThrowIfCancellationRequested();
+                        if (fileKey.RemoveSelf &&
+                            IsSafeCleanupDirectory(directory, restrictCustomDatabase) &&
+                            !ProtectedPathService.IntersectsProtectedTree(directory, protectedPaths))
+                        {
+                            removeSelfDirs.Add(directory);
+                        }
+
                         try
                         {
                             var options = new EnumerationOptions
@@ -144,26 +164,29 @@ public sealed class Winapp2CleanupService(ReportService reports)
                                 AttributesToSkip = FileAttributes.ReparsePoint,
                                 MatchCasing = MatchCasing.CaseInsensitive
                             };
-                            var pattern = fileKey.Extension == "*.*" ? "*" : fileKey.Extension;
-                            foreach (var file in Directory.EnumerateFiles(directory, pattern, options))
+
+                            foreach (var pattern in patterns)
                             {
-                                cancellationToken.ThrowIfCancellationRequested();
-                                var fullPath = Path.GetFullPath(file);
-                                if (!IsSafeCleanupFile(fullPath, directory, restrictCustomDatabase))
+                                foreach (var file in Directory.EnumerateFiles(directory, pattern, options))
                                 {
-                                    AddWarning($"{entry.Name}: blocked unsafe cleanup target {fullPath}");
-                                    continue;
-                                }
+                                    cancellationToken.ThrowIfCancellationRequested();
+                                    var fullPath = Path.GetFullPath(file);
+                                    if (!IsSafeCleanupFile(fullPath, directory, restrictCustomDatabase))
+                                    {
+                                        AddWarning($"{entry.Name}: blocked unsafe cleanup target {fullPath}");
+                                        continue;
+                                    }
 
-                                if (ProtectedPathService.IsProtectedPath(fullPath, protectedPaths))
-                                {
-                                    AddWarning($"{entry.Name}: skipped user-protected target {fullPath}");
-                                    continue;
-                                }
+                                    if (ProtectedPathService.IsProtectedPath(fullPath, protectedPaths))
+                                    {
+                                        AddWarning($"{entry.Name}: skipped user-protected target {fullPath}");
+                                        continue;
+                                    }
 
-                                if (!IsExcluded(fullPath, entry.ExcludeKeys) && seen.Add(fullPath))
-                                {
-                                    candidates.Add(new Winapp2CleanupCandidate(entry.Name, fullPath, new FileInfo(fullPath).Length));
+                                    if (!IsExcluded(fullPath, entry.ExcludeKeys) && seen.Add(fullPath))
+                                    {
+                                        candidates.Add(new Winapp2CleanupCandidate(entry.Name, fullPath, new FileInfo(fullPath).Length));
+                                    }
                                 }
                             }
                         }
@@ -184,10 +207,111 @@ public sealed class Winapp2CleanupService(ReportService reports)
         {
             warnings.Add($"{suppressedWarningCount:N0} additional warning(s) were suppressed.");
         }
-        return new Winapp2CleanupPreview(candidates, warnings.Distinct().ToList());
+        return new Winapp2CleanupPreview(candidates, warnings.Distinct().ToList())
+        {
+            RemoveSelfDirectories = removeSelfDirs.ToList()
+        };
+    }
+
+    internal static IReadOnlyList<string> ParsePatterns(string? extension)
+    {
+        if (string.IsNullOrWhiteSpace(extension))
+        {
+            return ["*"];
+        }
+
+        var parts = extension
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(part => part == "*.*" ? "*" : part)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        return parts.Count == 0 ? ["*"] : parts;
+    }
+
+    private static void TryPruneEmptyDirectoryTree(
+        string directory,
+        IReadOnlyList<string>? protectedPaths,
+        bool restrictCustomDatabase)
+    {
+        if (!Directory.Exists(directory) ||
+            !IsSafeCleanupDirectory(directory, restrictCustomDatabase) ||
+            ProtectedPathService.IntersectsProtectedTree(directory, protectedPaths))
+        {
+            return;
+        }
+
+        try
+        {
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.ReparsePoint
+            };
+            var subDirs = Directory.EnumerateDirectories(directory, "*", options)
+                .OrderByDescending(path => path.Length)
+                .ToList();
+
+            foreach (var subDir in subDirs)
+            {
+                try
+                {
+                    if (!HasReparsePointInPath(subDir))
+                    {
+                        Directory.Delete(subDir, recursive: false);
+                    }
+                }
+                catch
+                {
+                    // Ignore non-empty or locked subdirectories.
+                }
+            }
+
+            if (!HasReparsePointInPath(directory))
+            {
+                Directory.Delete(directory, recursive: false);
+            }
+        }
+        catch
+        {
+            // Ignore non-empty or locked directory.
+        }
+    }
+
+    private static bool IsSafeCleanupDirectory(string directory, bool restrictCustomDatabase)
+    {
+        if (IsNetworkPath(directory) || HasReparsePointInPath(directory))
+        {
+            return false;
+        }
+
+        var fullDir = Path.GetFullPath(directory);
+        var sampleFile = Path.Combine(fullDir, "winopt-check.tmp");
+        return IsSafeCleanupPathCore(sampleFile, fullDir, restrictCustomDatabase);
     }
 
     private static bool IsSafeCleanupFile(
+        string filePath,
+        string sourceDirectory,
+        bool restrictCustomDatabase)
+    {
+        if (!IsSafeCleanupPathCore(filePath, sourceDirectory, restrictCustomDatabase))
+        {
+            return false;
+        }
+
+        try
+        {
+            return (File.GetAttributes(filePath) & FileAttributes.ReparsePoint) == 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsSafeCleanupPathCore(
         string filePath,
         string sourceDirectory,
         bool restrictCustomDatabase)
@@ -234,19 +358,7 @@ public sealed class Winapp2CleanupService(ReportService reports)
             return false;
         }
 
-        if (restrictCustomDatabase && !IsRecognizedDisposableDirectory(sourceDirectory))
-        {
-            return false;
-        }
-
-        try
-        {
-            return (File.GetAttributes(filePath) & FileAttributes.ReparsePoint) == 0;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
+        return !restrictCustomDatabase || IsRecognizedDisposableDirectory(sourceDirectory);
     }
 
     private static bool IsNetworkPath(string path)

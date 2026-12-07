@@ -16,6 +16,8 @@ public sealed class OneClickMaintenanceService(
     public static IReadOnlyList<OneClickItemDefinition> Items { get; } =
     [
         new("cleanup.temp", true, false),
+        new("cleanup.thumbnails", true, false),
+        new("cleanup.tooljunk", true, false),
         new("cleanup.browser", false, false),
         new("cleanup.shaders", false, false),
         new("cleanup.crashdumps", false, false),
@@ -23,10 +25,12 @@ public sealed class OneClickMaintenanceService(
         new("cleanup.prefetch", false, false),
         new("cleanup.defenderlogs", false, false),
         new("cleanup.systemdumps", false, false),
+        new("cleanup.windowslogs", false, false),
         new("cleanup.recyclebin", false, false),
         new("privacy.recentFiles", false, false),
         new("privacy.powershell", false, false),
         new("cleanup.dev", false, false),
+        new("cleanup.aicaches", false, false),
         new("cleanup.windowsupdate", false, false),
         new("network.dns", false, true),
         new("optimization.drives", false, true)

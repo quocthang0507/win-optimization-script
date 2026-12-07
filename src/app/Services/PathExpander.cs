@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 
@@ -10,29 +11,44 @@ public static class PathExpander
     {
         if (string.IsNullOrWhiteSpace(path)) return string.Empty;
 
-        // Standard Windows environment variables
-        var expanded = Environment.ExpandEnvironmentVariables(path);
+        var expanded = path;
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var localAppDataLow = string.IsNullOrWhiteSpace(userProfile)
+            ? string.Empty
+            : Path.Combine(userProfile, "AppData", "LocalLow");
+        var systemDrive = Path.GetPathRoot(Environment.SystemDirectory)?.TrimEnd('\\', '/') ?? "C:";
 
-        // Winapp2 specific custom variables
-        if (expanded.Contains("%Documents%"))
-            expanded = expanded.Replace("%Documents%", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
-            
-        if (expanded.Contains("%CommonAppData%"))
-            expanded = expanded.Replace("%CommonAppData%", Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData));
+        (string Token, string Value)[] replacements =
+        [
+            ("%Documents%", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)),
+            ("%CommonAppData%", Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)),
+            ("%ProgramData%", Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)),
+            ("%LocalAppDataLow%", localAppDataLow),
+            ("%ProgramFiles%", Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles)),
+            ("%ProgramFiles(x86)%", Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)),
+            ("%CommonProgramFiles%", Environment.GetFolderPath(Environment.SpecialFolder.CommonProgramFiles)),
+            ("%Pictures%", Environment.GetFolderPath(Environment.SpecialFolder.MyPictures)),
+            ("%Music%", Environment.GetFolderPath(Environment.SpecialFolder.MyMusic)),
+            ("%Video%", Environment.GetFolderPath(Environment.SpecialFolder.MyVideos)),
+            ("%Public%", Environment.GetEnvironmentVariable("PUBLIC") ?? @"C:\Users\Public"),
+            ("%AppData%", Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)),
+            ("%LocalAppData%", Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)),
+            ("%UserProfile%", userProfile),
+            ("%WinDir%", Environment.GetFolderPath(Environment.SpecialFolder.Windows)),
+            ("%SystemDrive%", systemDrive)
+        ];
 
-        if (expanded.Contains("%LocalAppDataLow%"))
+        foreach (var (token, value) in replacements)
         {
-            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            expanded = expanded.Replace("%LocalAppDataLow%", Path.Combine(userProfile, "AppData", "LocalLow"));
+            if (!string.IsNullOrEmpty(value) &&
+                expanded.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                expanded = expanded.Replace(token, value, StringComparison.OrdinalIgnoreCase);
+            }
         }
 
-        if (expanded.Contains("%ProgramFiles%"))
-            expanded = expanded.Replace("%ProgramFiles%", Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
-
-        if (expanded.Contains("%ProgramFiles(x86)%"))
-            expanded = expanded.Replace("%ProgramFiles(x86)%", Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86));
-
-        return expanded;
+        // Standard Windows environment variables for any remaining tokens
+        return Environment.ExpandEnvironmentVariables(expanded);
     }
 
     public static bool Exists(string path)

@@ -111,6 +111,8 @@ public sealed class UiUxRegressionTests
     [Theory]
     [InlineData("cleanup.prefetch", "oldPrefetch")]
     [InlineData("cleanup.defenderlogs", "defenderLogs")]
+    [InlineData("cleanup.windowslogs", "oldLogs")]
+    [InlineData("cleanup.aicaches", "aiCaches")]
     [InlineData("cleanup.errorreports", "diagnostics")]
     [InlineData("cleanup.systemdumps", "diagnostics")]
     [InlineData("cleanup.windowsupdate", "highRisk")]

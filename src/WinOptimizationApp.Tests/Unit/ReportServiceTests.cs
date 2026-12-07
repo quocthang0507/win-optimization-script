@@ -190,6 +190,42 @@ public sealed class ReportServiceTests : IDisposable
         Assert.Null(summary.LastRunAt);
     }
 
+    [Fact]
+    public async Task GetHistorySummary_ExcludesOverlappingOneClickAggregateToAvoidDoubleCounting()
+    {
+        var service = new ReportService(new PathService(_root));
+        var t0 = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var child1 = new TaskRunResult("cleanup.temp", "Temporary files", t0, t0.AddSeconds(2), true, 1500, 3, 0, ["OK"], []);
+        var child2 = new TaskRunResult("cleanup.thumbnails", "Thumbnails", t0.AddSeconds(2), t0.AddSeconds(4), true, 2500, 4, 0, ["OK"], []);
+        var aggregate = new TaskRunResult("maintenance.oneclick", "1-click cleanup & boost", t0, t0.AddSeconds(4), true, 4000, 7, 0, ["Aggregate"], []);
+
+        await service.SaveAsync(child1);
+        await Task.Delay(20);
+        await service.SaveAsync(child2);
+        await Task.Delay(20);
+        await service.SaveAsync(aggregate);
+
+        var summary = service.GetHistorySummary();
+        Assert.Equal(4000, summary.TotalFreedBytes);
+        Assert.Equal(7, summary.TotalFilesRemoved);
+        Assert.Equal(2, summary.TotalRuns);
+    }
+
+    [Fact]
+    public async Task GetHistorySummary_CountsStandaloneOneClickReportWhenNoChildOverlaps()
+    {
+        var service = new ReportService(new PathService(_root));
+        var t0 = DateTimeOffset.UtcNow.AddMinutes(-10);
+        var standaloneAggregate = new TaskRunResult("maintenance.oneclick", "1-click cleanup & boost", t0, t0.AddSeconds(5), true, 6000, 9, 0, ["Standalone"], []);
+
+        await service.SaveAsync(standaloneAggregate);
+
+        var summary = service.GetHistorySummary();
+        Assert.Equal(6000, summary.TotalFreedBytes);
+        Assert.Equal(9, summary.TotalFilesRemoved);
+        Assert.Equal(1, summary.TotalRuns);
+    }
+
     private static string WriteFile(string directory, string name, DateTimeOffset lastWrite)
     {
         var path = Path.Combine(directory, name);

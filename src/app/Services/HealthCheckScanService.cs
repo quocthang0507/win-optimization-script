@@ -8,6 +8,8 @@ public static class HealthCheckScanService
     [
         "cleanup.temp",
         "cleanup.shaders",
+        "cleanup.thumbnails",
+        "cleanup.tooljunk",
         "cleanup.recyclebin"
     ];
 

@@ -16,6 +16,21 @@ public sealed class PathExpanderTests : IDisposable
         Assert.False(PathExpander.Exists(Path.Combine(_root, "Firefox*", "Cache")));
     }
 
+    [Fact]
+    public void Expand_ReplacesWinapp2VariablesCaseInsensitively()
+    {
+        var commonAppData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var localAppDataLow = Path.Combine(userProfile, "AppData", "LocalLow");
+
+        Assert.Equal(
+            Path.Combine(commonAppData, "TestVendor", "Logs"),
+            PathExpander.Expand(@"%commonappdata%\TestVendor\Logs"));
+        Assert.Equal(
+            Path.Combine(localAppDataLow, "Unity", "Cache"),
+            PathExpander.Expand(@"%localappdatalow%\Unity\Cache"));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
