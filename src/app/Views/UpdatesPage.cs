@@ -16,6 +16,7 @@ public sealed partial class UpdatesPage : BasePage
     private CheckBox? _showPinnedCheckBox;
     private List<WingetPackage> _packages = [];
     private readonly Dictionary<string, TextBlock> _packageStatusLabels = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (string Text, Color Color)> _lastRunStatuses = new(StringComparer.OrdinalIgnoreCase);
     private bool _isUpgrading;
     private CancellationTokenSource? _upgradeCancellation;
     private int _appliedRevision = -1;
@@ -167,6 +168,7 @@ public sealed partial class UpdatesPage : BasePage
 
         MainWindow.SetStatusText(T("updates.scanning"));
         SetUpdateControlsEnabled(false);
+        _lastRunStatuses.Clear();
         _resultPanel.Children.Clear();
         try
         {
@@ -190,6 +192,11 @@ public sealed partial class UpdatesPage : BasePage
         var state = MainWindow.SessionState;
         _packages = state.UpdatePackages.ToList();
         _appliedRevision = state.UpdatesRevision;
+        var activeKeys = _packages.Select(PackageKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var staleKey in _lastRunStatuses.Keys.Where(key => !activeKeys.Contains(key)).ToList())
+        {
+            _lastRunStatuses.Remove(staleKey);
+        }
         if (!string.IsNullOrWhiteSpace(state.UpdatesError))
         {
             _resultPanel.Children.Clear();
@@ -299,7 +306,7 @@ public sealed partial class UpdatesPage : BasePage
 
         var grid = new Grid { ColumnSpacing = 12 };
         grid.ColumnDefinitions.Add(new ColumnDefinition());
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(190) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(240) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var leftPanel = new Grid { ColumnSpacing = 12 };
@@ -328,14 +335,20 @@ public sealed partial class UpdatesPage : BasePage
         grid.Children.Add(leftPanel);
 
         var isPinned = WingetService.IsPackagePinned(package.Id, MainWindow.Settings.PinnedWingetPackageIds);
+        var packageKey = PackageKey(package);
+        var hasSavedStatus = _lastRunStatuses.TryGetValue(packageKey, out var savedStatus);
         var statusText = new TextBlock
         {
-            Text = isPinned ? T("updates.pinned") : T("updates.pending"),
+            Text = hasSavedStatus ? savedStatus.Text : (isPinned ? T("updates.pinned") : T("updates.pending")),
             TextWrapping = TextWrapping.Wrap,
-            Foreground = Brush(isPinned ? Colors.Goldenrod : Colors.Gray),
+            Foreground = Brush(hasSavedStatus ? savedStatus.Color : (isPinned ? Colors.Goldenrod : Colors.Gray)),
             VerticalAlignment = VerticalAlignment.Center
         };
-        _packageStatusLabels[PackageKey(package)] = statusText;
+        if (hasSavedStatus)
+        {
+            ToolTipService.SetToolTip(statusText, savedStatus.Text);
+        }
+        _packageStatusLabels[packageKey] = statusText;
         Grid.SetColumn(statusText, 1);
         grid.Children.Add(statusText);
 
@@ -352,6 +365,11 @@ public sealed partial class UpdatesPage : BasePage
             F("common.actionFor", pinTooltip, package.Name),
             (_, _) =>
             {
+                if (_isUpgrading)
+                {
+                    return;
+                }
+
                 MainWindow.Settings.PinnedWingetPackageIds = WingetService
                     .TogglePinnedPackage(MainWindow.Settings.PinnedWingetPackageIds, package.Id, out _)
                     .ToList();
@@ -372,7 +390,7 @@ public sealed partial class UpdatesPage : BasePage
             {
                 Process.Start(new ProcessStartInfo
                 {
-                    FileName = $"https://winget.run/pkg/{Uri.EscapeDataString(package.Id)}",
+                    FileName = WingetService.GetPackageWebUrl(package),
                     UseShellExecute = true
                 });
             }
@@ -397,7 +415,7 @@ public sealed partial class UpdatesPage : BasePage
                     progressRing.Visibility = Visibility.Visible;
                     infoPanel.Visibility = Visibility.Collapsed;
 
-                    var pkgDetails = await MainWindow.Winget.ShowPackageAsync(package.Id);
+                    var pkgDetails = await MainWindow.Winget.ShowPackageAsync(package.Id, package.Source);
                     if (pkgDetails != null)
                     {
                         infoPanel.Children.Clear();
@@ -546,6 +564,11 @@ public sealed partial class UpdatesPage : BasePage
 
         try
         {
+            foreach (var package in packages)
+            {
+                _lastRunStatuses.Remove(PackageKey(package));
+            }
+
             for (var index = 0; index < packages.Count; index++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -568,7 +591,7 @@ public sealed partial class UpdatesPage : BasePage
                             cancellationToken);
                         if (!downloadResult.Success)
                         {
-                            throw new InvalidOperationException(F("updates.downloadFailed", SummarizeFailure(downloadResult)));
+                            throw new InvalidOperationException(F("updates.downloadFailed", WingetService.SummarizeFailure(downloadResult)));
                         }
                     }
 
@@ -579,7 +602,7 @@ public sealed partial class UpdatesPage : BasePage
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     cancelled = true;
-                    SetPackageStatus(package, T("common.cancelled"), Colors.DarkOrange);
+                    SetPackageStatus(package, T("common.cancelled"), Colors.DarkOrange, persist: true);
                     break;
                 }
                 catch (Exception ex)
@@ -591,14 +614,14 @@ public sealed partial class UpdatesPage : BasePage
                 {
                     succeeded++;
                     reportMessages.Add($"{package.Name} ({package.Id}): {package.InstalledVersion} -> {package.AvailableVersion}");
-                    SetPackageStatus(package, T("updates.upgradeSucceeded"), Colors.MediumSeaGreen);
+                    SetPackageStatus(package, T("updates.upgradeSucceeded"), Colors.MediumSeaGreen, persist: true);
                 }
                 else
                 {
                     failed++;
-                    var failure = SummarizeFailure(result);
+                    var failure = WingetService.SummarizeFailure(result);
                     reportErrors.Add($"{package.Name} ({package.Id}): {failure}");
-                    SetPackageStatus(package, F("updates.upgradeFailed", failure), Colors.IndianRed);
+                    SetPackageStatus(package, F("updates.upgradeFailed", failure), Colors.IndianRed, persist: true);
                 }
             }
         }
@@ -695,32 +718,24 @@ public sealed partial class UpdatesPage : BasePage
         }
     }
 
-    private void SetPackageStatus(WingetPackage package, string text, Color color)
+    private void SetPackageStatus(WingetPackage package, string text, Color color, bool persist = false)
     {
-        if (_packageStatusLabels.TryGetValue(PackageKey(package), out var statusText))
+        var key = PackageKey(package);
+        if (persist)
+        {
+            _lastRunStatuses[key] = (text, color);
+        }
+
+        if (_packageStatusLabels.TryGetValue(key, out var statusText))
         {
             statusText.Text = text;
             statusText.Foreground = Brush(color);
+            ToolTipService.SetToolTip(statusText, text);
         }
     }
 
     private static string PackageKey(WingetPackage package)
     {
         return $"{package.Source}|{package.Id}";
-    }
-
-    private static string SummarizeFailure(WingetPackageUpgradeResult result)
-    {
-        if (!string.IsNullOrWhiteSpace(result.StandardError))
-        {
-            return result.StandardError;
-        }
-
-        if (!string.IsNullOrWhiteSpace(result.StandardOutput))
-        {
-            return result.StandardOutput.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? result.StandardOutput;
-        }
-
-        return $"Exit code {result.ExitCode}";
     }
 }

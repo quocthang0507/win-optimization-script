@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Text;
+using System.Text.RegularExpressions;
 using WinOptimizationApp.Models;
 
 namespace WinOptimizationApp.Services;
@@ -6,6 +9,12 @@ public sealed class WingetService
 {
     private const string AgreementArguments = "--accept-package-agreements --accept-source-agreements --disable-interactivity";
     private const string SourceAgreementArguments = "--accept-source-agreements --disable-interactivity";
+    internal const int ExitCodeUpdateNotApplicable = unchecked((int)0x8A15002B);
+    internal const int ExitCodeInstallInstallerFailed = unchecked((int)0x8A150049);
+    internal const int ExitCodeDownloadProhibited = unchecked((int)0x8A15004C);
+    private const string InstallerLogPrefix = "Installer log is available at:";
+    private static readonly Regex MultiSpaceSeparatorRegex = new(@"\s{2,}", RegexOptions.Compiled);
+    private static readonly Regex DownloadProgressRegex = new(@"\b\d+(?:\.\d+)?\s*(?:B|KB|MB|GB)\s*/\s*\d+(?:\.\d+)?\s*(?:B|KB|MB|GB)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly EnumerationOptions DownloadEnumeration = new()
     {
         RecurseSubdirectories = true,
@@ -66,6 +75,29 @@ public sealed class WingetService
         }
 
         var result = await _commands.RunCaptureAsync("winget.exe", BuildUpgradeArguments(package), cancellationToken);
+        var effectivePackage = package;
+        if (result.ExitCode != 0 &&
+            package.Source.Equals("msstore", StringComparison.OrdinalIgnoreCase) &&
+            IsUpdateNotApplicable(result.ExitCode, result.StandardOutput, result.StandardError))
+        {
+            var fallbackPackage = await TryFindInstalledWingetEquivalentAsync(package, cancellationToken);
+            if (fallbackPackage is not null)
+            {
+                var fallbackResult = await _commands.RunCaptureAsync("winget.exe", BuildUpgradeArguments(fallbackPackage), cancellationToken);
+                result = fallbackResult;
+                effectivePackage = fallbackPackage;
+            }
+        }
+
+        if (result.ExitCode != 0 && NeedsAllUsersMsiRetry(result.ExitCode, result.StandardOutput))
+        {
+            var retryResult = await _commands.RunCaptureAsync(
+                "winget.exe",
+                BuildUpgradeArguments(effectivePackage, customInstallerArguments: "ALLUSERS=1"),
+                cancellationToken);
+            result = retryResult;
+        }
+
         return new WingetPackageUpgradeResult(
             package,
             result.ExitCode == 0,
@@ -112,6 +144,20 @@ public sealed class WingetService
                 "winget.exe",
                 BuildDownloadArguments(package, stagingDirectory),
                 cancellationToken);
+            if (result.ExitCode != 0 &&
+                package.Source.Equals("msstore", StringComparison.OrdinalIgnoreCase) &&
+                ShouldRetryDownloadFromWingetSource(result.ExitCode, result.StandardOutput, result.StandardError))
+            {
+                var fallbackPackage = await TryFindInstalledWingetEquivalentAsync(package, cancellationToken);
+                if (fallbackPackage is not null)
+                {
+                    result = await _commands.RunCaptureAsync(
+                        "winget.exe",
+                        BuildDownloadArguments(fallbackPackage, stagingDirectory),
+                        cancellationToken);
+                }
+            }
+
             if (result.ExitCode != 0)
             {
                 return new WingetPackageUpgradeResult(
@@ -189,11 +235,38 @@ public sealed class WingetService
 
     public static string BuildUpgradeArguments(WingetPackage package)
     {
+        return BuildUpgradeArguments(package, null);
+    }
+
+    public static string BuildUpgradeArguments(WingetPackage package, string? customInstallerArguments)
+    {
         var source = string.IsNullOrWhiteSpace(package.Source)
             ? string.Empty
             : $" --source {QuoteArgument(package.Source)}";
+        var custom = string.IsNullOrWhiteSpace(customInstallerArguments)
+            ? string.Empty
+            : $" --custom {QuoteArgument(customInstallerArguments)}";
 
-        return $"upgrade --id {QuoteArgument(package.Id)} --exact --silent{source} {AgreementArguments}";
+        return $"upgrade --id {QuoteArgument(package.Id)} --exact --silent{source}{custom} {AgreementArguments}";
+    }
+
+    internal static string BuildShowArguments(string packageId, string? source = null)
+    {
+        var sourceArgument = string.IsNullOrWhiteSpace(source)
+            ? string.Empty
+            : $" --source {QuoteArgument(source)}";
+
+        return $"show --id {QuoteArgument(packageId)} --exact{sourceArgument} {SourceAgreementArguments}";
+    }
+
+    public static string GetPackageWebUrl(WingetPackage package)
+    {
+        if (package.Source.Equals("msstore", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"https://apps.microsoft.com/detail/{Uri.EscapeDataString(package.Id)}";
+        }
+
+        return $"https://winget.run/pkg/{Uri.EscapeDataString(package.Id)}";
     }
 
     public static string BuildDownloadArguments(WingetPackage package, string downloadDirectory)
@@ -371,49 +444,719 @@ public sealed class WingetService
         }
     }
 
-    private static IReadOnlyList<WingetPackage> Parse(string output)
+    internal sealed record WingetSearchEntry(string Name, string Id, string Version, string Match);
+
+    internal static IReadOnlyList<WingetPackage> Parse(string output)
     {
         var packages = new List<WingetPackage>();
-        var lines = output.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries);
-        var separatorIndex = Array.FindIndex(lines, line => line.TrimStart().StartsWith("---", StringComparison.Ordinal));
+        if (string.IsNullOrWhiteSpace(output))
+        {
+            return packages;
+        }
+
+        var lines = NormalizeConsoleLines(output);
+        var separatorIndex = Array.FindIndex(lines, IsSeparatorLine);
         if (separatorIndex < 0)
         {
             return packages;
         }
 
-        foreach (var line in lines.Skip(separatorIndex + 1))
+        var headerLine = separatorIndex > 0 ? lines[separatorIndex - 1] : null;
+        var columnStarts = DetectColumnStarts(headerLine, minColumns: 4, maxColumns: 5);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (var i = separatorIndex + 1; i < lines.Length; i++)
         {
-            if (line.Contains("upgrades available", StringComparison.OrdinalIgnoreCase) ||
-                line.Contains("No installed package", StringComparison.OrdinalIgnoreCase))
+            var line = lines[i];
+            if (string.IsNullOrWhiteSpace(line))
             {
                 continue;
             }
 
-            var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length < 4)
+            if (IsFooterOrSectionBoundary(line))
+            {
+                break;
+            }
+
+            string name;
+            string id;
+            string installed;
+            string available;
+            string source;
+
+            if (columnStarts is not null)
+            {
+                var columns = SliceByDisplayColumns(line, columnStarts);
+                name = columns[0];
+                id = columns[1];
+                installed = columns[2];
+                available = columns[3];
+                source = columns.Length >= 5 ? columns[4] : string.Empty;
+            }
+            else
+            {
+                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 5)
+                {
+                    continue;
+                }
+
+                source = parts[^1];
+                available = parts[^2];
+                installed = parts[^3];
+                id = parts[^4];
+                name = string.Join(' ', parts[..^4]);
+            }
+
+            if (string.IsNullOrWhiteSpace(name) ||
+                string.IsNullOrWhiteSpace(available) ||
+                !IsValidPackageId(id) ||
+                source.Contains(' ', StringComparison.Ordinal))
             {
                 continue;
             }
 
-            var source = parts[^1];
-            var available = parts[^2];
-            var installed = parts[^3];
-            var id = parts[^4];
-            var name = string.Join(' ', parts[..^4]);
+            var dedupeKey = $"{source}|{id}";
+            if (!seen.Add(dedupeKey))
+            {
+                continue;
+            }
+
             packages.Add(new WingetPackage(name, id, installed, available, source));
         }
 
         return packages;
     }
 
-    public async Task<WingetPackageDetails?> ShowPackageAsync(string packageId, CancellationToken cancellationToken = default)
+    internal static IReadOnlyList<WingetSearchEntry> ParseSearchResults(string output)
     {
-        if (!_commands.Exists("winget"))
+        var entries = new List<WingetSearchEntry>();
+        if (string.IsNullOrWhiteSpace(output))
+        {
+            return entries;
+        }
+
+        var lines = NormalizeConsoleLines(output);
+        var separatorIndex = Array.FindIndex(lines, IsSeparatorLine);
+        if (separatorIndex < 0)
+        {
+            return entries;
+        }
+
+        var headerLine = separatorIndex > 0 ? lines[separatorIndex - 1] : null;
+        var columnStarts = DetectColumnStarts(headerLine, minColumns: 3, maxColumns: 4);
+        if (columnStarts is null)
+        {
+            return entries;
+        }
+
+        for (var i = separatorIndex + 1; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+
+            if (IsFooterOrSectionBoundary(line))
+            {
+                break;
+            }
+
+            var columns = SliceByDisplayColumns(line, columnStarts);
+            var name = columns[0];
+            var id = columns[1];
+            var version = columns[2];
+            var match = columns.Length >= 4 ? columns[3] : string.Empty;
+
+            if (string.IsNullOrWhiteSpace(name) || !IsValidPackageId(id))
+            {
+                continue;
+            }
+
+            entries.Add(new WingetSearchEntry(name, id, version, match));
+        }
+
+        return entries;
+    }
+
+    public static string SummarizeFailure(WingetPackageUpgradeResult result)
+    {
+        return ExtractFailureDetail(result.ExitCode, result.StandardOutput, result.StandardError, inspectLogFile: true);
+    }
+
+    internal static string ExtractFailureDetail(
+        int exitCode,
+        string standardOutput,
+        string standardError,
+        bool inspectLogFile = true)
+    {
+        var errorLines = NormalizeConsoleLines(standardError)
+            .Select(line => line.Trim())
+            .Where(line => !IsNoiseOutputLine(line))
+            .ToList();
+        if (errorLines.Count > 0)
+        {
+            return errorLines[^1];
+        }
+
+        var logPath = ExtractInstallerLogPath(standardOutput);
+        var msiReason = inspectLogFile && !string.IsNullOrWhiteSpace(logPath)
+            ? TryExtractMsiLogReason(logPath)
+            : null;
+
+        var meaningfulOutputLines = NormalizeConsoleLines(standardOutput)
+            .Select(line => line.Trim())
+            .Where(line => !IsNoiseOutputLine(line))
+            .ToList();
+        var lastMeaningful = meaningfulOutputLines.LastOrDefault();
+
+        if (!string.IsNullOrWhiteSpace(lastMeaningful) && !string.IsNullOrWhiteSpace(msiReason))
+        {
+            return $"{lastMeaningful} — {msiReason}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(lastMeaningful))
+        {
+            return lastMeaningful;
+        }
+
+        if (!string.IsNullOrWhiteSpace(msiReason))
+        {
+            return msiReason;
+        }
+
+        return exitCode < 0
+            ? $"Exit code {exitCode} (0x{unchecked((uint)exitCode):X8})"
+            : $"Exit code {exitCode}";
+    }
+
+    internal static string? ExtractInstallerLogPath(string standardOutput)
+    {
+        if (string.IsNullOrWhiteSpace(standardOutput))
         {
             return null;
         }
 
-        var result = await _commands.RunCaptureAsync("winget.exe", $"show --id {QuoteArgument(packageId)} --exact", cancellationToken);
+        foreach (var line in NormalizeConsoleLines(standardOutput))
+        {
+            var trimmed = line.Trim();
+            if (trimmed.StartsWith(InstallerLogPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                var path = trimmed[InstallerLogPrefix.Length..].Trim().Trim('"');
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    return path;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    internal static bool NeedsAllUsersMsiRetry(int exitCode, string standardOutput, string? msiLogText = null)
+    {
+        var isInstaller1603 = exitCode == ExitCodeInstallInstallerFailed ||
+                              standardOutput.Contains("exit code: 1603", StringComparison.OrdinalIgnoreCase);
+        if (!isInstaller1603)
+        {
+            return false;
+        }
+
+        var logContent = msiLogText;
+        if (logContent is null)
+        {
+            var logPath = ExtractInstallerLogPath(standardOutput);
+            if (string.IsNullOrWhiteSpace(logPath) || !IsReadableLogFile(logPath))
+            {
+                return false;
+            }
+
+            logContent = ReadHeadLines(logPath, maxLines: 500);
+        }
+
+        if (string.IsNullOrWhiteSpace(logContent))
+        {
+            return false;
+        }
+
+        return logContent.Contains("ALLUSERS=1", StringComparison.OrdinalIgnoreCase) &&
+               (logContent.Contains("already installed for everyone", StringComparison.OrdinalIgnoreCase) ||
+                logContent.Contains("installed for all users", StringComparison.OrdinalIgnoreCase) ||
+                logContent.Contains("MSIINSTALLPERUSER", StringComparison.OrdinalIgnoreCase));
+    }
+
+    internal static bool IsUpdateNotApplicable(int exitCode, string standardOutput, string standardError)
+    {
+        if (exitCode == ExitCodeUpdateNotApplicable)
+        {
+            return true;
+        }
+
+        return standardOutput.Contains("does not apply to your system or requirements", StringComparison.OrdinalIgnoreCase) ||
+               standardError.Contains("does not apply to your system or requirements", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ShouldRetryDownloadFromWingetSource(int exitCode, string standardOutput, string standardError)
+    {
+        if (exitCode == ExitCodeDownloadProhibited || IsUpdateNotApplicable(exitCode, standardOutput, standardError))
+        {
+            return true;
+        }
+
+        return standardOutput.Contains("not supported", StringComparison.OrdinalIgnoreCase) ||
+               standardOutput.Contains("prohibited", StringComparison.OrdinalIgnoreCase) ||
+               standardError.Contains("not supported", StringComparison.OrdinalIgnoreCase) ||
+               standardError.Contains("prohibited", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task<WingetPackage?> TryFindInstalledWingetEquivalentAsync(
+        WingetPackage package,
+        CancellationToken cancellationToken)
+    {
+        var searchResult = await _commands.RunCaptureAsync(
+            "winget.exe",
+            $"search --tag {QuoteArgument(package.Id)} --source \"winget\" {SourceAgreementArguments}",
+            cancellationToken);
+        if (searchResult.ExitCode != 0)
+        {
+            return null;
+        }
+
+        var candidates = ParseSearchResults(searchResult.StandardOutput);
+        var match = candidates.FirstOrDefault(entry =>
+            IsValidPackageId(entry.Id) &&
+            entry.Name.Equals(package.Name, StringComparison.OrdinalIgnoreCase));
+        if (match is null)
+        {
+            return null;
+        }
+
+        var listResult = await _commands.RunCaptureAsync(
+            "winget.exe",
+            $"list --id {QuoteArgument(match.Id)} --exact --source \"winget\" {SourceAgreementArguments}",
+            cancellationToken);
+        if (listResult.ExitCode != 0)
+        {
+            return null;
+        }
+
+        var installedMatches = Parse(listResult.StandardOutput);
+        var confirmed = installedMatches.Any(item => item.Id.Equals(match.Id, StringComparison.OrdinalIgnoreCase)) ||
+                        listResult.StandardOutput.Contains(match.Id, StringComparison.OrdinalIgnoreCase);
+        if (!confirmed)
+        {
+            return null;
+        }
+
+        return package with { Id = match.Id, Source = "winget" };
+    }
+
+    internal static string[] NormalizeConsoleLines(string output)
+    {
+        if (string.IsNullOrEmpty(output))
+        {
+            return [];
+        }
+
+        var rawLines = output.Split('\n');
+        var normalized = new string[rawLines.Length];
+        for (var i = 0; i < rawLines.Length; i++)
+        {
+            var line = rawLines[i].TrimEnd('\r');
+            var lastCarriageReturn = line.LastIndexOf('\r');
+            if (lastCarriageReturn >= 0)
+            {
+                line = line[(lastCarriageReturn + 1)..];
+            }
+
+            normalized[i] = line;
+        }
+
+        return normalized;
+    }
+
+    internal static int[]? DetectColumnStarts(string? headerLine, int minColumns = 3, int maxColumns = 5)
+    {
+        if (string.IsNullOrWhiteSpace(headerLine))
+        {
+            return null;
+        }
+
+        var tokenStarts = new List<int>();
+        var inToken = false;
+        var displayColumn = 0;
+        foreach (var rune in headerLine.EnumerateRunes())
+        {
+            var isWhitespace = Rune.IsWhiteSpace(rune);
+            if (!isWhitespace && !inToken)
+            {
+                tokenStarts.Add(displayColumn);
+                inToken = true;
+            }
+            else if (isWhitespace)
+            {
+                inToken = false;
+            }
+
+            displayColumn += GetDisplayWidth(rune);
+        }
+
+        if (tokenStarts.Count >= minColumns && tokenStarts.Count <= maxColumns)
+        {
+            return tokenStarts.ToArray();
+        }
+
+        if (tokenStarts.Count > maxColumns)
+        {
+            var spanStarts = new List<int>();
+            var trimmed = headerLine.Trim();
+            if (!string.IsNullOrEmpty(trimmed))
+            {
+                var leadingOffset = headerLine.Length - headerLine.TrimStart().Length;
+                var currentIndex = leadingOffset;
+                foreach (Match separatorMatch in MultiSpaceSeparatorRegex.Matches(headerLine, leadingOffset))
+                {
+                    if (separatorMatch.Index > currentIndex)
+                    {
+                        spanStarts.Add(GetDisplayColumnAtCharIndex(headerLine, currentIndex));
+                    }
+
+                    currentIndex = separatorMatch.Index + separatorMatch.Length;
+                }
+
+                if (currentIndex < headerLine.Length && !string.IsNullOrWhiteSpace(headerLine[currentIndex..]))
+                {
+                    spanStarts.Add(GetDisplayColumnAtCharIndex(headerLine, currentIndex));
+                }
+            }
+
+            if (spanStarts.Count >= minColumns && spanStarts.Count <= maxColumns)
+            {
+                return spanStarts.ToArray();
+            }
+        }
+
+        return null;
+    }
+
+    private static string[] SliceByDisplayColumns(string line, int[] columnStarts)
+    {
+        var count = columnStarts.Length;
+        var rawIndices = new int[count];
+        for (var i = 0; i < count; i++)
+        {
+            rawIndices[i] = FindCharIndexForDisplayColumn(line, columnStarts[i]);
+        }
+
+        var snappedIndices = new int[count];
+        snappedIndices[0] = rawIndices[0];
+        for (var i = 1; i < count; i++)
+        {
+            var idx = Math.Clamp(rawIndices[i], snappedIndices[i - 1], line.Length);
+            if (idx > snappedIndices[i - 1] &&
+                idx < line.Length &&
+                !char.IsWhiteSpace(line[idx - 1]) &&
+                !char.IsWhiteSpace(line[idx]))
+            {
+                idx = SnapToNearestWhitespaceBoundary(line, idx, snappedIndices[i - 1]);
+            }
+
+            snappedIndices[i] = idx;
+        }
+
+        var columns = new string[count];
+        for (var i = 0; i < count; i++)
+        {
+            var start = snappedIndices[i];
+            var end = i + 1 < count ? snappedIndices[i + 1] : line.Length;
+            columns[i] = start < end ? line[start..end].Trim() : string.Empty;
+        }
+
+        return columns;
+    }
+
+    private static int SnapToNearestWhitespaceBoundary(string line, int targetIndex, int minStartIndex)
+    {
+        var backwardWhitespace = -1;
+        for (var i = targetIndex - 1; i > minStartIndex; i--)
+        {
+            if (char.IsWhiteSpace(line[i]))
+            {
+                if (!string.IsNullOrWhiteSpace(line[minStartIndex..i]))
+                {
+                    backwardWhitespace = i;
+                }
+
+                break;
+            }
+        }
+
+        var forwardWhitespace = -1;
+        for (var i = targetIndex; i < line.Length; i++)
+        {
+            if (char.IsWhiteSpace(line[i]))
+            {
+                forwardWhitespace = i;
+                break;
+            }
+        }
+
+        if (backwardWhitespace >= 0 && forwardWhitespace >= 0)
+        {
+            var backDistance = targetIndex - backwardWhitespace;
+            var forwardDistance = forwardWhitespace - targetIndex;
+            return forwardDistance <= backDistance ? forwardWhitespace : backwardWhitespace;
+        }
+
+        if (forwardWhitespace >= 0)
+        {
+            return forwardWhitespace;
+        }
+
+        if (backwardWhitespace >= 0)
+        {
+            return backwardWhitespace;
+        }
+
+        return targetIndex;
+    }
+
+    private static int FindCharIndexForDisplayColumn(string text, int targetDisplayColumn)
+    {
+        if (targetDisplayColumn <= 0 || string.IsNullOrEmpty(text))
+        {
+            return 0;
+        }
+
+        var currentColumn = 0;
+        var charIndex = 0;
+        while (charIndex < text.Length)
+        {
+            if (currentColumn >= targetDisplayColumn)
+            {
+                return charIndex;
+            }
+
+            var status = Rune.DecodeFromUtf16(text.AsSpan(charIndex), out var rune, out var charsConsumed);
+            if (status != System.Buffers.OperationStatus.Done || charsConsumed <= 0)
+            {
+                charsConsumed = 1;
+                currentColumn += 1;
+            }
+            else
+            {
+                currentColumn += GetDisplayWidth(rune);
+            }
+
+            charIndex += charsConsumed;
+        }
+
+        return text.Length;
+    }
+
+    private static int GetDisplayColumnAtCharIndex(string text, int targetCharIndex)
+    {
+        var clamped = Math.Clamp(targetCharIndex, 0, text.Length);
+        var currentColumn = 0;
+        var charIndex = 0;
+        while (charIndex < clamped)
+        {
+            var status = Rune.DecodeFromUtf16(text.AsSpan(charIndex, clamped - charIndex), out var rune, out var charsConsumed);
+            if (status != System.Buffers.OperationStatus.Done || charsConsumed <= 0)
+            {
+                charsConsumed = 1;
+                currentColumn += 1;
+            }
+            else
+            {
+                currentColumn += GetDisplayWidth(rune);
+            }
+
+            charIndex += charsConsumed;
+        }
+
+        return currentColumn;
+    }
+
+    private static int GetDisplayWidth(Rune rune)
+    {
+        var category = Rune.GetUnicodeCategory(rune);
+        if (category is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or UnicodeCategory.Format)
+        {
+            return 0;
+        }
+
+        var value = rune.Value;
+        if ((value >= 0x1100 && value <= 0x115F) ||
+            (value >= 0x2E80 && value <= 0x9FFF) ||
+            (value >= 0xAC00 && value <= 0xD7A3) ||
+            (value >= 0xF900 && value <= 0xFAFF) ||
+            (value >= 0xFE10 && value <= 0xFE6F) ||
+            (value >= 0xFF00 && value <= 0xFF60) ||
+            (value >= 0xFFE0 && value <= 0xFFE6) ||
+            (value >= 0x1F300 && value <= 0x1FAFF) ||
+            (value >= 0x20000 && value <= 0x3FFFD))
+        {
+            return 2;
+        }
+
+        return 1;
+    }
+
+    private static bool IsSeparatorLine(string line)
+    {
+        var trimmed = line.Trim();
+        return trimmed.Length >= 3 && trimmed.All(character => character == '-');
+    }
+
+    private static bool IsFooterOrSectionBoundary(string line)
+    {
+        return line.Contains("upgrades available", StringComparison.OrdinalIgnoreCase) ||
+               line.Contains("No installed package", StringComparison.OrdinalIgnoreCase) ||
+               line.Contains("version numbers that cannot be determined", StringComparison.OrdinalIgnoreCase) ||
+               line.Contains("have pins that prevent", StringComparison.OrdinalIgnoreCase) ||
+               line.Contains("require explicit targeting", StringComparison.OrdinalIgnoreCase) ||
+               line.StartsWith("The following packages", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsNoiseOutputLine(string trimmedLine)
+    {
+        if (string.IsNullOrWhiteSpace(trimmedLine))
+        {
+            return true;
+        }
+
+        if (trimmedLine.All(character => character is '-' or '\\' or '|' or '/' or '█' or '▒' or '░' or '▓' or '▀' or '▄' or '▌' or '▐' or ' '))
+        {
+            return true;
+        }
+
+        if (DownloadProgressRegex.IsMatch(trimmedLine))
+        {
+            return true;
+        }
+
+        if (trimmedLine.Length <= 5 && trimmedLine.EndsWith('%') && trimmedLine[..^1].All(char.IsDigit))
+        {
+            return true;
+        }
+
+        return trimmedLine.StartsWith("Found ", StringComparison.OrdinalIgnoreCase) ||
+               trimmedLine.StartsWith("This application is licensed", StringComparison.OrdinalIgnoreCase) ||
+               trimmedLine.StartsWith("Microsoft is not responsible", StringComparison.OrdinalIgnoreCase) ||
+               trimmedLine.StartsWith("Downloading ", StringComparison.OrdinalIgnoreCase) ||
+               trimmedLine.StartsWith("Successfully verified installer hash", StringComparison.OrdinalIgnoreCase) ||
+               trimmedLine.StartsWith("Starting package install", StringComparison.OrdinalIgnoreCase) ||
+               trimmedLine.StartsWith("Starting package upgrade", StringComparison.OrdinalIgnoreCase) ||
+               trimmedLine.StartsWith(InstallerLogPrefix, StringComparison.OrdinalIgnoreCase) ||
+               trimmedLine.StartsWith("The following packages", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsReadableLogFile(string path)
+    {
+        try
+        {
+            var extension = Path.GetExtension(path);
+            return (extension.Equals(".log", StringComparison.OrdinalIgnoreCase) ||
+                    extension.Equals(".txt", StringComparison.OrdinalIgnoreCase)) &&
+                   File.Exists(path);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string ReadHeadLines(string logPath, int maxLines)
+    {
+        try
+        {
+            using var reader = new StreamReader(logPath, detectEncodingFromByteOrderMarks: true);
+            var builder = new StringBuilder();
+            for (var i = 0; i < maxLines; i++)
+            {
+                var line = reader.ReadLine();
+                if (line is null)
+                {
+                    break;
+                }
+
+                builder.AppendLine(line);
+            }
+
+            return builder.ToString();
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private static string? TryExtractMsiLogReason(string logPath)
+    {
+        if (!IsReadableLogFile(logPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var reader = new StreamReader(logPath, detectEncodingFromByteOrderMarks: true);
+            string? fallbackError = null;
+            for (var i = 0; i < 2000; i++)
+            {
+                var line = reader.ReadLine();
+                if (line is null)
+                {
+                    break;
+                }
+
+                var productMarker = line.IndexOf("Product:", StringComparison.OrdinalIgnoreCase);
+                if (productMarker >= 0)
+                {
+                    var reasonMarker = line.IndexOf(" -- ", productMarker, StringComparison.Ordinal);
+                    if (reasonMarker >= 0)
+                    {
+                        var reason = line[(reasonMarker + 4)..].Trim();
+                        if (!string.IsNullOrWhiteSpace(reason) &&
+                            !reason.Equals("Installation failed.", StringComparison.OrdinalIgnoreCase) &&
+                            !reason.Equals("Configuration failed.", StringComparison.OrdinalIgnoreCase) &&
+                            !reason.Equals("Installation completed successfully.", StringComparison.OrdinalIgnoreCase) &&
+                            !reason.Equals("Removal completed successfully.", StringComparison.OrdinalIgnoreCase) &&
+                            !reason.Equals("Restart required.", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return reason;
+                        }
+                    }
+                }
+
+                if (fallbackError is null)
+                {
+                    var trimmed = line.Trim();
+                    if (trimmed.StartsWith("Error ", StringComparison.OrdinalIgnoreCase) && trimmed.Length > 10)
+                    {
+                        fallbackError = trimmed;
+                    }
+                }
+            }
+
+            return fallbackError;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task<WingetPackageDetails?> ShowPackageAsync(string packageId, string? source = null, CancellationToken cancellationToken = default)
+    {
+        if (!IsValidPackageId(packageId) || !_commands.Exists("winget"))
+        {
+            return null;
+        }
+
+        var result = await _commands.RunCaptureAsync("winget.exe", BuildShowArguments(packageId, source), cancellationToken);
         if (result.ExitCode != 0)
         {
             return null;

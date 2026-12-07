@@ -77,26 +77,79 @@ function Invoke-Spinner {
     $spinner = @('-', '\', '|', '/')
     $i = 0
 
-    if ($null -ne $InitializationScript) {
-        $job = Start-Job -InitializationScript $InitializationScript -ScriptBlock $ScriptBlock -ArgumentList $effectiveArgs
+    $runspace = $null
+    $ps = $null
+    $outputLines = @()
+    $infoLines = @()
+    $warningLines = @()
+    $errorLines = @()
+
+    try {
+        # Run in an in-process STA runspace so Windows PowerShell 5.1 does not hit CreateProcess's 32 KB -EncodedCommand limit.
+        $runspace = [runspacefactory]::CreateRunspace()
+        $runspace.ApartmentState = [System.Threading.ApartmentState]::STA
+        $runspace.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+        $runspace.Open()
+
+        $ps = [powershell]::Create()
+        $ps.Runspace = $runspace
+
+        if ($null -ne $InitializationScript) {
+            [void]$ps.AddScript($InitializationScript.ToString(), $false)
+            [void]$ps.Invoke()
+            if ($ps.Streams.Error.Count -gt 0) {
+                $errorLines += @($ps.Streams.Error | ForEach-Object { "$_" })
+            }
+            $ps.Commands.Clear()
+        }
+
+        [void]$ps.AddScript($ScriptBlock.ToString())
+        foreach ($arg in @($effectiveArgs)) {
+            [void]$ps.AddArgument($arg)
+        }
+
+        $asyncResult = $ps.BeginInvoke()
+        while (-not $asyncResult.IsCompleted) {
+            Write-Host -NoNewline ("`b" + $spinner[$i])
+            $i = ($i + 1) % $spinner.Count
+            Start-Sleep -Milliseconds 100
+        }
+
+        $outputLines = @($ps.EndInvoke($asyncResult))
+        $infoLines = @($ps.Streams.Information | ForEach-Object { "$($_.MessageData)" })
+        $warningLines = @($ps.Streams.Warning | ForEach-Object { "$_" })
+        $errorLines += @($ps.Streams.Error | ForEach-Object { "$_" })
+    }
+    catch {
+        $errorLines += @($_.Exception.Message)
+    }
+    finally {
+        if ($null -ne $ps) { $ps.Dispose() }
+        if ($null -ne $runspace) {
+            try { $runspace.Close() } catch { }
+            $runspace.Dispose()
+        }
+    }
+
+    if ($errorLines.Count -gt 0 -and $outputLines.Count -eq 0 -and $infoLines.Count -eq 0) {
+        Write-Host -NoNewline "`b] Failed." -ForegroundColor Red
     }
     else {
-        $job = Start-Job -ScriptBlock $ScriptBlock -ArgumentList $effectiveArgs
+        Write-Host -NoNewline "`b] Done." -ForegroundColor Green
     }
-
-    while ($job.State -eq 'Running') {
-        Write-Host -NoNewline ("`b" + $spinner[$i])
-        $i = ($i + 1) % $spinner.Count
-        Start-Sleep -Milliseconds 100
-    }
-
-    Write-Host -NoNewline "`b] Done." -ForegroundColor Green
     Write-Host ""
 
-    $outputLines = @(Receive-Job -Job $job)
-    $outputLines | ForEach-Object { Write-Host $_ }
-    Remove-Job -Job $job
-    Write-OperationReport -ActionName $Message -PreviewMode $isPreview -Messages ($outputLines | ForEach-Object { "$_" })
+    foreach ($line in $outputLines) { Write-Host $line }
+    foreach ($line in $infoLines) { Write-Host $line }
+    foreach ($line in $warningLines) { Write-Host $line -ForegroundColor Yellow }
+    foreach ($line in $errorLines) { Write-Host $line -ForegroundColor Red }
+
+    $reportLines = @()
+    $reportLines += @($outputLines | ForEach-Object { "$_" })
+    $reportLines += @($infoLines | ForEach-Object { "$_" })
+    $reportLines += @($warningLines | ForEach-Object { "WARN: $_" })
+    $reportLines += @($errorLines | ForEach-Object { "ERROR: $_" })
+    Write-OperationReport -ActionName $Message -PreviewMode $isPreview -Messages $reportLines
 }
 
 function Write-Rule {

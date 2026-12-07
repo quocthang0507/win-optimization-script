@@ -204,4 +204,182 @@ ReleaseNotesUrl: https://github.com/git-for-windows/git/releases/tag/v2.55.0.win
         Assert.False(isNowPinned);
         Assert.Empty(afterUnpin);
     }
+
+    [Fact]
+    public void Parse_HandlesAnyDeskSpaceInVersion_AndTightSingleSpaceColumns()
+    {
+        const string output = """
+            Name                               Id                                  Version      Available    Source
+            --------------------------------------------------------------------------------------------------------
+            AnyDesk                            AnyDesk.AnyDesk                     ad 9.8.3     9.8.5        winget
+            Docker Desktop                     XP8CBJ40XLBWKX                      4.84.0       4.101.0      msstore
+            FilmCraft                          ArtCraft.FilmCraft                  0.20.1       0.21.1       winget
+            Grammarly for Windows              Grammarly.Grammarly                 1.2.315.2011 1.2.320.2019 winget
+            17 upgrades available.
+            """;
+
+        var packages = WingetService.Parse(output);
+
+        Assert.Equal(4, packages.Count);
+        Assert.Equal(new WingetPackage("AnyDesk", "AnyDesk.AnyDesk", "ad 9.8.3", "9.8.5", "winget"), packages[0]);
+        Assert.Equal(new WingetPackage("Docker Desktop", "XP8CBJ40XLBWKX", "4.84.0", "4.101.0", "msstore"), packages[1]);
+        Assert.Equal(new WingetPackage("FilmCraft", "ArtCraft.FilmCraft", "0.20.1", "0.21.1", "winget"), packages[2]);
+        Assert.Equal(new WingetPackage("Grammarly for Windows", "Grammarly.Grammarly", "1.2.315.2011", "1.2.320.2019", "winget"), packages[3]);
+    }
+
+    [Fact]
+    public void Parse_HandlesLessThanVersion_CarriageReturnSpinners_AndIgnoresProseFooters()
+    {
+        var output =
+            "   - \r   \\ \r   | \rName                               Id                                  Version      Available    Source\r\n" +
+            "--------------------------------------------------------------------------------------------------------\r\n" +
+            "   / \rLegacy Tool                        Vendor.LegacyTool                   < 1.0.2      1.2.0        winget\r\n" +
+            "1 package(s) have version numbers that cannot be determined. Use --include-unknown to see all results.\r\n" +
+            "1 upgrades available.\r\n";
+
+        var packages = WingetService.Parse(output);
+
+        var package = Assert.Single(packages);
+        Assert.Equal("Legacy Tool", package.Name);
+        Assert.Equal("Vendor.LegacyTool", package.Id);
+        Assert.Equal("< 1.0.2", package.InstalledVersion);
+        Assert.Equal("1.2.0", package.AvailableVersion);
+        Assert.Equal("winget", package.Source);
+    }
+
+    [Fact]
+    public void Parse_HandlesWideCjkCharactersInPackageName()
+    {
+        const string output = """
+            Name                Id                  Version   Available Source
+            ------------------------------------------------------------------
+            中文应用 App        Vendor.CjkApp       1.0.0     1.1.0     winget
+            """;
+
+        var packages = WingetService.Parse(output);
+
+        var package = Assert.Single(packages);
+        Assert.Equal("中文应用 App", package.Name);
+        Assert.Equal("Vendor.CjkApp", package.Id);
+        Assert.Equal("1.0.0", package.InstalledVersion);
+        Assert.Equal("1.1.0", package.AvailableVersion);
+        Assert.Equal("winget", package.Source);
+    }
+
+    [Fact]
+    public void ParseSearchResults_ExtractsWingetEquivalentFromTagSearch()
+    {
+        const string output = """
+            Name           Id                   Version Match
+            ---------------------------------------------------------------
+            Docker Desktop Docker.DockerDesktop 4.101.0 Tag: xp8cbj40xlbwkx
+            """;
+
+        var results = WingetService.ParseSearchResults(output);
+
+        var entry = Assert.Single(results);
+        Assert.Equal("Docker Desktop", entry.Name);
+        Assert.Equal("Docker.DockerDesktop", entry.Id);
+        Assert.Equal("4.101.0", entry.Version);
+        Assert.Equal("Tag: xp8cbj40xlbwkx", entry.Match);
+    }
+
+    [Fact]
+    public void BuildUpgradeArguments_WithCustomArguments_IncludesCustomFlag()
+    {
+        var package = new WingetPackage("FilmCraft", "ArtCraft.FilmCraft", "0.20.1", "0.21.1", "winget");
+
+        var arguments = WingetService.BuildUpgradeArguments(package, "ALLUSERS=1");
+
+        Assert.Contains("upgrade --id \"ArtCraft.FilmCraft\" --exact --silent --source \"winget\"", arguments);
+        Assert.Contains("--custom \"ALLUSERS=1\"", arguments);
+    }
+
+    [Fact]
+    public void BuildShowArguments_IncludesSourceAndAgreementFlags()
+    {
+        var arguments = WingetService.BuildShowArguments("XP8CBJ40XLBWKX", "msstore");
+
+        Assert.Contains("show --id \"XP8CBJ40XLBWKX\" --exact", arguments);
+        Assert.Contains("--source \"msstore\"", arguments);
+        Assert.Contains("--accept-source-agreements", arguments);
+        Assert.Contains("--disable-interactivity", arguments);
+    }
+
+    [Fact]
+    public void GetPackageWebUrl_SelectsStoreOrWingetRunBySource()
+    {
+        var storePkg = new WingetPackage("Docker Desktop", "XP8CBJ40XLBWKX", "4.84.0", "4.101.0", "msstore");
+        var wingetPkg = new WingetPackage("AnyDesk", "AnyDesk.AnyDesk", "ad 9.8.3", "9.8.5", "winget");
+
+        Assert.Equal("https://apps.microsoft.com/detail/XP8CBJ40XLBWKX", WingetService.GetPackageWebUrl(storePkg));
+        Assert.Equal("https://winget.run/pkg/AnyDesk.AnyDesk", WingetService.GetPackageWebUrl(wingetPkg));
+    }
+
+    [Fact]
+    public void SummarizeFailure_SkipsInstallerLogPathAndProgressNoise()
+    {
+        var package = new WingetPackage("FilmCraft", "ArtCraft.FilmCraft", "0.20.1", "0.21.1", "winget");
+        var output =
+            "Found FilmCraft [ArtCraft.FilmCraft]\n" +
+            "Downloading https://example.com/filmcraft.msi\n" +
+            "  ██████████████████████████████  45.0 MB / 45.0 MB\n" +
+            "Successfully verified installer hash\n" +
+            "Starting package install...\n" +
+            "Installer failed with exit code: 1603\n" +
+            "Installer log is available at: C:\\nonexistent\\missing-filmcraft.log";
+        var result = new WingetPackageUpgradeResult(package, false, WingetService.ExitCodeInstallInstallerFailed, output, string.Empty);
+
+        var summary = WingetService.SummarizeFailure(result);
+
+        Assert.Equal("Installer failed with exit code: 1603", summary);
+    }
+
+    [Fact]
+    public void SummarizeFailure_AndNeedsAllUsersMsiRetry_ExtractReasonFromMsiLog()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "WinOptimizationAppTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        var logPath = Path.Combine(tempDir, "filmcraft-install.log");
+        try
+        {
+            const string msiReasonLine = "MSI (s) (84:E0) [21:40:08:466]: Product: FilmCraft -- This app is already installed for everyone. Choose Everyone to update it, or pass ALLUSERS=1 to msiexec. Uninstall that copy before changing who it is installed for.";
+            File.WriteAllText(
+                logPath,
+                $"""
+                === Logging started: 07/12/2026  21:40:08 ===
+                {msiReasonLine}
+                Property(S): MSIINSTALLPERUSER = 1
+                MSI (s) (84:E0) [21:40:08:494]: Product: FilmCraft -- Installation failed.
+                """);
+
+            var package = new WingetPackage("FilmCraft", "ArtCraft.FilmCraft", "0.20.1", "0.21.1", "winget");
+            var output =
+                "Starting package install...\n" +
+                "Installer failed with exit code: 1603\n" +
+                $"Installer log is available at: {logPath}";
+            var result = new WingetPackageUpgradeResult(package, false, WingetService.ExitCodeInstallInstallerFailed, output, string.Empty);
+
+            var summary = WingetService.SummarizeFailure(result);
+
+            Assert.Contains("Installer failed with exit code: 1603", summary);
+            Assert.Contains("already installed for everyone", summary);
+            Assert.True(WingetService.NeedsAllUsersMsiRetry(WingetService.ExitCodeInstallInstallerFailed, output));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void IsUpdateNotApplicable_DetectsExitCodeAndMessage()
+    {
+        Assert.True(WingetService.IsUpdateNotApplicable(WingetService.ExitCodeUpdateNotApplicable, string.Empty, string.Empty));
+        Assert.True(WingetService.IsUpdateNotApplicable(1, "A newer package version is available in a configured source, but it does not apply to your system or requirements.", string.Empty));
+        Assert.False(WingetService.IsUpdateNotApplicable(0, string.Empty, string.Empty));
+    }
 }
